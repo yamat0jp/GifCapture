@@ -21,7 +21,7 @@ object OKRightDlg: TOKRightDlg
     Top = 88
     Width = 43
     Height = 15
-    Caption = 'ver 1.1.1'
+    Caption = 'ver 1.5.1'
   end
   object Label2: TLabel
     Left = 24
@@ -47,9 +47,9 @@ object OKRightDlg: TOKRightDlg
   object Label5: TLabel
     Left = 24
     Top = 115
-    Width = 52
+    Width = 71
     Height = 15
-    Caption = #25774#20687#38291#38548
+    Caption = #12501#12524#12540#12512#12524#12540#12488
   end
   object Label6: TLabel
     Left = 215
@@ -59,11 +59,11 @@ object OKRightDlg: TOKRightDlg
     Caption = 'sec'
   end
   object Label7: TLabel
-    Left = 215
+    Left = 209
     Top = 115
-    Width = 28
+    Width = 16
     Height = 15
-    Caption = 'msec'
+    Caption = 'fps'
   end
   object OKBtn: TButton
     Left = 300
@@ -117,7 +117,7 @@ object OKRightDlg: TOKRightDlg
     Width = 81
     Height = 23
     TabOrder = 5
-    Text = '100'
+    Text = '20'
   end
   object UpDown2: TUpDown
     Left = 187
@@ -133,10 +133,10 @@ object OKRightDlg: TOKRightDlg
     Width = 16
     Height = 23
     Associate = Edit3
-    Min = 100
-    Max = 750
+    Min = 5
+    Max = 60
     Increment = 10
-    Position = 100
+    Position = 20
     TabOrder = 7
   end
 end

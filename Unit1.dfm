@@ -91,7 +91,6 @@ object Form1: TForm1
     end
     object Action3: TAction
       Caption = #38283#12367
-      OnExecute = Action3Execute
     end
     object Action2: TAction
       Caption = #32066#20102

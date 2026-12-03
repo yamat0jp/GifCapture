@@ -6,7 +6,7 @@ uses
   Winapi.Windows, Winapi.Messages, System.SysUtils, System.Variants, System.Classes, Vcl.Graphics,
   Vcl.Controls, Vcl.Forms, Vcl.Dialogs, System.Actions, Vcl.ActnList,
   Vcl.ToolWin, Vcl.ActnMan, Vcl.ActnCtrls, Vcl.PlatformDefaultStyleActnCtrls,
-  Vcl.ExtCtrls, System.Generics.Collections;
+  Vcl.ExtCtrls, System.Generics.Collections, Vcl.Imaging.pngimage;
 
 type
   TDataRecord = record
@@ -26,16 +26,14 @@ type
     procedure FormCreate(Sender: TObject);
     procedure Action1Execute(Sender: TObject);
     procedure Action2Execute(Sender: TObject);
-    procedure Action3Execute(Sender: TObject);
     procedure Action4Execute(Sender: TObject);
     procedure Action5Execute(Sender: TObject);
     procedure FormCloseQuery(Sender: TObject; var CanClose: Boolean);
   private
     { Private 宣言 }
-    List: TObjectList<TGraphic>;
+    List: TObjectList<TPngImage>;
     fname: string;
-    data: TDataRecord;
-    procedure CaptureScreenToImage(Sender: TImage);
+    procedure CaptureScreenToImage(out Bitmap: TBitmap);
   public
     { Public 宣言 }
   end;
@@ -47,13 +45,14 @@ implementation
 
 {$R *.dfm}
 
-uses Vcl.Imaging.GIFImg, Vcl.Imaging.pngimage, System.Threading, System.IOUtils, System.DateUtils,
+uses System.Threading, System.IOUtils, System.DateUtils,
   Unit2, OKCANCL2;
 
 const
-  title = 'GIF Capture %s';
+  title = 'Screen Capture %s';
 
 var
+  data: TDataRecord;
   [weak] task: ITask;
 
 function RunConsoleCommand(const Command: string): Boolean;
@@ -98,33 +97,17 @@ begin
   end;
 end;
 
-procedure SaveBitmapsToAnimatedGIF(const Bitmaps: array of TGraphic; const FileName: string);
+procedure SavePngToAnimation(const pngs: array of TPngImage; const FileName: string);
 var
-  Frame: TGIFFrame;
+  name, cmd: string;
 begin
-  if Length(Bitmaps) = 0 then Exit;
-
-  var GIF := TGIFImage.Create;
-  try
-    // GIFのベースとなるサイズを1枚目の画像に合わせる
-    GIF.Width := Bitmaps[0].Width;
-    GIF.Height := Bitmaps[0].Height;
-
-    for var i := Low(Bitmaps) to High(Bitmaps) do
-    begin
-      Frame := GIF.Add(Bitmaps[i]);
-
-    // アニメーションのループ設定（0 = 無限ループ）
-    // ※Netscape拡張ブロックを追加してループ回数を指定します
-      TGIFAppExtNSLoop.Create(Frame).Loops:=0;
-      TGIFGraphicControlExtension.Create(Frame).Delay:=Form1.data.shotcount div 10;
-    end;
-
-    // GIFファイルとして書き出し
-    GIF.SaveToFile(FileName);
-  finally
-    GIF.Free;
-  end;
+  name:=ExtractFilePath(FileName);
+  for var i := 0 to High(pngs) do
+    pngs[i].SaveToFile(String.Format(name+'%.3d.png',[i+1]));
+  cmd:='ffmpeg -framerate %d -i %s%%03d.png -vcodec libx264 -pix_fmt yuv420p -crf 20 -r 30 '+FileName;
+  RunConsoleCommand(String.Format(cmd,[data.shotcount,name]));
+  for var i := 0 to High(pngs) do
+    DeleteFile(String.Format(name+'%.3d.png',[i+1]));
 end;
 
 procedure TForm1.FormDestroy(Sender: TObject);
@@ -134,102 +117,162 @@ end;
 
 procedure TForm1.FormCreate(Sender: TObject);
 begin
-  List:=TObjectList<TGraphic>.Create;
+  List:=TObjectList<TPngImage>.Create;
   data.sleeptime:=3000;
   data.shotsecond:=30;
-  data.shotcount:=250;
+  data.shotcount:=20;
 end;
 
 procedure TForm1.Action1Execute(Sender: TObject);
 var
-  s, path: string;
-  y,m,d,hour,minute, second, msec: Word;
+  s, path, targetFile: string;
+  y, m, d, hour, minute, second, msec: Word;
+  useCrop: Boolean;
+  cropRect: TRect;
+  totalFrames, sleepMs: Integer;
 begin
   if Assigned(task) then
     Exit;
-  Caption:=Format(title,['[準備中]']);
+
+  useCrop := Action4.Checked;
+  if useCrop then
+  begin
+    if Form2.ShowModal = mrCancel then
+      Exit;
+    cropRect := Form2.rect;
+  end;
+
   Image1.Hide;
   List.Clear;
+  Caption := Format(title, ['[準備中]']);
+
   DecodeDateTime(Now, y, m, d, hour, minute, second, msec);
-  s:= Format('ScreenShot-%u-%u-%u-%u%u%u.gif', [y, m, d, hour, minute, second]);
-  path := TPath.Combine(TPath.GetPicturesPath, 'ScreenShots','GifShot');
-  fname := TPath.Combine(path,s);
-  if not TDirectory.Exists(path) then
-    TDirectory.CreateDirectory(path);
-  if Action4.Checked and(Form2.ShowModal = mrCancel) then
-    Exit;
-  Sleep(data.sleeptime);
-  WindowState:=TWindowState.wsMinimized;
-  Caption:=Format(title,['撮影中']);
+  s := Format('ScreenShot-%u-%u-%u-%u%u%u.mp4', [y, m, d, hour, minute, second]);
+  path := TPath.Combine(TPath.GetPicturesPath, 'ScreenShots');
+  path := TPath.Combine(path, 'GifShot');
+  targetFile := TPath.Combine(path, s);
+  fname := targetFile;
+
+  ForceDirectories(path);
+
+  if data.sleeptime > 0 then
+    Sleep(data.sleeptime);
+
+  WindowState := TWindowState.wsMinimized;
+  Caption := Format(title, ['撮影中']);
+  Application.ProcessMessages;
   Sleep(200);
+
+  totalFrames := data.shotsecond * data.shotcount;
+  if data.shotcount > 0 then
+    sleepMs := 1000 div data.shotcount
+  else
+    sleepMs := 100;
 
   task := TTask.Run(
     procedure
     var
+      i: Integer;
       png: TPngImage;
+      bmp, bmp2: TBitmap;
+      canceled: Boolean;
     begin
-      png:=nil;
+      canceled := False;
+      bmp2 := TBitmap.Create;
       try
-        var bmp:=TBitmap.Create;
-        for var i := 1 to (data.shotsecond*1000) div data.shotcount do
+        if useCrop then
+          bmp2.SetSize(cropRect.Width, cropRect.Height);
+
+        for i := 1 to totalFrames do
         begin
-          png := TPngImage.Create;
-          TThread.Synchronize(nil,
-            procedure
-            begin
-              CaptureScreenToImage(Image1);
-            end);
-          if Action4.Checked then
+          if (task <> nil) and (task.Status = TTaskStatus.Canceled) then
           begin
-            bmp.SetSize(Form2.rect.Width,Form2.rect.Height);
-            bmp.Canvas.CopyRect(TRect.Create(0, 0, bmp.Width, bmp.Height),
-              Image1.Canvas, Form2.rect);
-            png.Assign(bmp);
+            canceled := True;
+            Break;
+          end;
+
+          bmp := nil;
+          png := TPngImage.Create;
+          try
+            CaptureScreenToImage(bmp);
+            try
+              if useCrop then
+              begin
+                bmp2.Canvas.CopyRect(
+                  TRect.Create(0, 0, bmp2.Width, bmp2.Height),
+                  bmp.Canvas,
+                  cropRect
+                );
+                png.Assign(bmp2);
+              end
+              else
+                png.Assign(bmp);
+            finally
+              bmp.Free;
+            end;
+            List.Add(png);
+          except
+            png.Free;
+            raise;
+          end;
+
+          if i < totalFrames then
+            Sleep(sleepMs);
+        end;
+      finally
+        bmp2.Free;
+      end;
+
+      TThread.Queue(nil,
+        procedure
+        begin
+          if canceled then
+          begin
+            WindowState := TWindowState.wsNormal;
+            Caption := Format(title, ['中断']);
+            Image1.Show;
           end
           else
-            png.Assign(Image1.Picture.Graphic);
-          List.Add(png);
-          Sleep(data.shotcount);
-        end;
-        bmp.Free;
-      except
-        png.Free;
+          begin
+            Caption := Format(title, ['処理中']);
+            WindowState := TWindowState.wsNormal;
+          end;
+        end);
+
+      if canceled then
+      begin
+        List.Clear;
+        Exit;
       end;
-      TThread.Queue(nil,
-        procedure
+      try
+        SavePngToAnimation(List.ToArray, targetFile);
+        List.Clear;
+        TThread.Queue(nil,
+          procedure
+          begin
+            ShowMessage('完成');
+            Caption := Format(title, ['']);
+            Image1.Show;
+          end);
+      except
+        on E: Exception do
         begin
-          Caption:=Format(title,['処理中']);
-        end);
-      WindowState:=TWindowState.wsNormal;
-      SaveBitmapsToAnimatedGIF(List.ToArray,fname);
-      RunConsoleCommand(Format('magick %s -layers optimize %s',[fname, fname]));
-      TThread.Queue(nil,
-        procedure
-        begin
-          Showmessage('完成');
-          Caption:=Format(title,['']);
-          Image1.Show;
-          Action3Execute(nil);
-        end);
+          List.Clear;
+          TThread.Queue(nil,
+            procedure
+            begin
+              ShowMessage('保存エラー: ' + E.Message);
+              Caption := Format(title, ['']);
+              Image1.Show;
+            end);
+        end;
+      end;
     end);
 end;
 
 procedure TForm1.Action2Execute(Sender: TObject);
 begin
   Close;
-end;
-
-procedure TForm1.Action3Execute(Sender: TObject);
-begin
-  if FileExists(fname) then
-  begin
-    Image1.Picture.LoadFromFile(fname);
-    with Image1.Picture.Graphic as TGifImage do
-    begin
-      Animate := true;
-      AnimateLoop := TGIFAnimationLoop.glEnabled;
-    end;
-  end;
 end;
 
 procedure TForm1.Action4Execute(Sender: TObject);
@@ -253,11 +296,10 @@ begin
   end;
 end;
 
-procedure TForm1.CaptureScreenToImage(Sender: TImage);
+procedure TForm1.CaptureScreenToImage(out Bitmap: TBitmap);
 var
   DesktopDC, MemDC: HDC;
   DesktopHandle: HWND;
-  Bitmap: TBitmap;
   rect: TRect;
 begin
   // デスクトップのハンドルを取得
@@ -280,10 +322,7 @@ begin
       SelectObject(MemDC, Bitmap.Handle);
       BitBlt(MemDC, 0, 0, rect.Width, rect.Height, DesktopDC, 0, 0, SRCCOPY);
 
-      // TImage に割り当てる
-      Sender.Picture.Assign(Bitmap);
     finally
-      Bitmap.Free;
       DeleteDC(MemDC);
     end;
   finally
@@ -296,7 +335,7 @@ begin
   if Assigned(task) then
   begin
     CanClose:=false;
-    Showmessage('動作中です');
+    task.Cancel;
   end;
 end;
 

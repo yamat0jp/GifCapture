@@ -1,10 +1,8 @@
-# GifCapture
+﻿# GifCapture
 
-スクリーンショットをGif画像に納めます。試験的に作っていてジョークソフトレベルです。
+スクリーンキャプチャソフトです。試験的に作っていてジョークソフトレベルです。
 
-ImageMagickをインストールしていれば最適化してくれるのでscoop install imagemagick
-
-してみてはどうでしょうか。
+ffmpegを必要としているのでscoop install ffmpegしてから使い始めてください。
 
 
 
@@ -14,9 +12,10 @@ ImageMagickをインストールしていれば最適化してくれるのでsco
 
 ソフトウェアが起動します。アンインストールはそれらファイルを削除で完了です。
 
+ffmpegをインストールし、パスを通しておいてください。
 
 
-PictureフォルダScreenShots GifShot にgifファイルが作成されます。
+PictureフォルダScreenShots GifShot にファイルが作成されます。
 
 
 
