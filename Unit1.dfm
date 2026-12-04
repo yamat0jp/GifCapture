@@ -3,8 +3,8 @@ object Form1: TForm1
   Top = 0
   BorderStyle = bsSingle
   Caption = 'GifCapture'
-  ClientHeight = 326
-  ClientWidth = 452
+  ClientHeight = 201
+  ClientWidth = 328
   Color = clBtnFace
   Font.Charset = DEFAULT_CHARSET
   Font.Color = clWindowText
@@ -16,22 +16,17 @@ object Form1: TForm1
   OnCreate = FormCreate
   OnDestroy = FormDestroy
   TextHeight = 15
-  object Image1: TImage
-    Left = 0
-    Top = 25
-    Width = 452
-    Height = 301
-    Align = alClient
-    Proportional = True
-    Stretch = True
-    ExplicitTop = 31
-    ExplicitWidth = 409
-    ExplicitHeight = 297
+  object Label1: TLabel
+    Left = 24
+    Top = 48
+    Width = 244
+    Height = 15
+    Caption = 'ffmpeg'#12398#12452#12531#12473#12488#12540#12523#12392#12497#12473#12398#35373#23450#12364#24517#35201#12391#12377#12290
   end
   object ActionToolBar1: TActionToolBar
     Left = 0
     Top = 0
-    Width = 452
+    Width = 328
     Height = 25
     ActionManager = ActionManager1
     Caption = 'ActionToolBar1'
@@ -47,6 +42,7 @@ object Form1: TForm1
     Font.Style = []
     ParentFont = False
     Spacing = 0
+    ExplicitWidth = 452
   end
   object ActionManager1: TActionManager
     ActionBars = <
@@ -82,8 +78,8 @@ object Form1: TForm1
       end
       item
       end>
-    Left = 336
-    Top = 72
+    Left = 224
+    Top = 96
     StyleName = 'Platform Default'
     object Action1: TAction
       Caption = #23455#34892
