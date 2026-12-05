@@ -14,7 +14,6 @@ object Form1: TForm1
   FormStyle = fsStayOnTop
   OnCloseQuery = FormCloseQuery
   OnCreate = FormCreate
-  OnDestroy = FormDestroy
   TextHeight = 15
   object Label1: TLabel
     Left = 24
@@ -42,7 +41,6 @@ object Form1: TForm1
     Font.Style = []
     ParentFont = False
     Spacing = 0
-    ExplicitWidth = 452
   end
   object ActionManager1: TActionManager
     ActionBars = <

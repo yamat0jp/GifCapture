@@ -6,11 +6,40 @@ uses
   Winapi.Windows, Winapi.Messages, System.SysUtils, System.Variants, System.Classes, Vcl.Graphics,
   Vcl.Controls, Vcl.Forms, Vcl.Dialogs, System.Actions, Vcl.ActnList,
   Vcl.ToolWin, Vcl.ActnMan, Vcl.ActnCtrls, Vcl.PlatformDefaultStyleActnCtrls,
-  Vcl.ExtCtrls, System.Generics.Collections, Vcl.Imaging.pngimage, Vcl.StdCtrls;
+  Vcl.ExtCtrls, System.Generics.Collections, Vcl.StdCtrls,
+  Winapi.D3D11, Winapi.Dxgi, Winapi.Dxgi1_2, Winapi.DxgiFormat, Winapi.D3DCommon;
 
 type
   TDataRecord = record
     sleeptime, shotsecond, shotcount: Integer;
+  end;
+
+  /// <summary>
+  /// Desktop Duplication API (DXGI 1.2) を用いた高速画面キャプチャクラス
+  /// </summary>
+  TDxgiScreenCapturer = class
+  private
+    FDevice: ID3D11Device;
+    FContext: ID3D11DeviceContext;
+    FDuplication: IDXGIOutputDuplication;
+    FStagingTex: ID3D11Texture2D;
+    FWidth: Integer;
+    FHeight: Integer;
+    FLastFrame: TBytes;
+    procedure CreateStagingTexture(Width, Height: Integer; Format: DXGI_FORMAT);
+  public
+    constructor Create(OutputIndex: UINT = 0);
+    destructor Destroy; override;
+
+    /// <summary>
+    /// 画面または指定矩形を BGRA (32bit) の生バイト列として取得する
+    /// </summary>
+    function CaptureFrame(out RawBgra: TBytes; out OutWidth, OutHeight: Integer;
+      const CropRect: TRect; UseCrop: Boolean = False;
+      TimeoutMs: UINT = 16): Boolean;
+
+    property Width: Integer read FWidth;
+    property Height: Integer read FHeight;
   end;
 
   TForm1 = class(TForm)
@@ -22,7 +51,6 @@ type
     Action4: TAction;
     Action5: TAction;
     Label1: TLabel;
-    procedure FormDestroy(Sender: TObject);
     procedure FormCreate(Sender: TObject);
     procedure Action1Execute(Sender: TObject);
     procedure Action2Execute(Sender: TObject);
@@ -30,9 +58,9 @@ type
     procedure Action5Execute(Sender: TObject);
     procedure FormCloseQuery(Sender: TObject; var CanClose: Boolean);
   private
-    List: TObjectList<TPngImage>;
     fname: string;
-    procedure CaptureScreenToImage(out Bitmap: TBitmap);
+    procedure CaptureScreenToRawBgraGdi(out RawBgra: TBytes; out OutWidth, OutHeight: Integer;
+      UseCrop: Boolean; const CropRect: TRect);
   public
   end;
 
@@ -44,21 +72,194 @@ implementation
 {$R *.dfm}
 
 uses
-  System.Threading, System.IOUtils, System.DateUtils,
-  Unit2, OKCANCL2;
+  System.Threading, System.IOUtils, System.DateUtils, System.Diagnostics, System.Math,
+  Unit2, OKCANCL2, System.SyncObjs;
 
 const
   title = 'Screen Capture %s';
+  DXGI_ERROR_ACCESS_LOST  = HRESULT($887A0026);
+  DXGI_ERROR_WAIT_TIMEOUT = HRESULT($887A0027);
 
 var
   data: TDataRecord;
-  task: ITask; // [weak] を削除して強参照で保持
+  task: ITask;
+  CachedEncoder: string = '';
 
-function RunConsoleCommand(const Command: string): Boolean;
+{ TDxgiScreenCapturer }
+
+constructor TDxgiScreenCapturer.Create(OutputIndex: UINT);
+const
+  FeatureLevels: array[0..1] of D3D_FEATURE_LEVEL = (
+    D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_10_1
+  );
+var
+  hr: HRESULT;
+  FeatureLevel: D3D_FEATURE_LEVEL;
+  DxgiDevice: IDXGIDevice;
+  DxgiAdapter: IDXGIAdapter;
+  DxgiOutput: IDXGIOutput;
+  DxgiOutput1: IDXGIOutput1;
+  OutDesc: DXGI_OUTPUT_DESC;
+begin
+  inherited Create;
+
+  hr := D3D11CreateDevice(
+    nil,
+    D3D_DRIVER_TYPE_HARDWARE,
+    0,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    @FeatureLevels[0],
+    Length(FeatureLevels),
+    D3D11_SDK_VERSION,
+    FDevice,
+    FeatureLevel,
+    FContext
+  );
+  if Failed(hr) then
+    raise Exception.CreateFmt('D3D11CreateDevice failed: 0x%.8x', [hr]);
+
+  if Failed(FDevice.QueryInterface(IDXGIDevice, DxgiDevice)) then
+    raise Exception.Create('IDXGIDevice query failed');
+
+  if Failed(DxgiDevice.GetAdapter(DxgiAdapter)) then
+    raise Exception.Create('GetAdapter failed');
+
+  hr := DxgiAdapter.EnumOutputs(OutputIndex, DxgiOutput);
+  if Failed(hr) then
+    raise Exception.CreateFmt('EnumOutputs(%d) failed: 0x%.8x', [OutputIndex, hr]);
+
+  DxgiOutput.GetDesc(OutDesc);
+  FWidth := OutDesc.DesktopCoordinates.Width;
+  FHeight := OutDesc.DesktopCoordinates.Height;
+
+  if Failed(DxgiOutput.QueryInterface(IDXGIOutput1, DxgiOutput1)) then
+    raise Exception.Create('IDXGIOutput1 query failed');
+
+  hr := DxgiOutput1.DuplicateOutput(FDevice, FDuplication);
+  if Failed(hr) then
+    raise Exception.CreateFmt('DuplicateOutput failed: 0x%.8x', [hr]);
+
+  CreateStagingTexture(FWidth, FHeight, DXGI_FORMAT_B8G8R8A8_UNORM);
+end;
+
+destructor TDxgiScreenCapturer.Destroy;
+begin
+  FDuplication := nil;
+  FStagingTex := nil;
+  FContext := nil;
+  FDevice := nil;
+  inherited;
+end;
+
+procedure TDxgiScreenCapturer.CreateStagingTexture(Width, Height: Integer; Format: DXGI_FORMAT);
+var
+  Desc: D3D11_TEXTURE2D_DESC;
+  hr: HRESULT;
+begin
+  ZeroMemory(@Desc, SizeOf(Desc));
+  Desc.Width := Width;
+  Desc.Height := Height;
+  Desc.MipLevels := 1;
+  Desc.ArraySize := 1;
+  Desc.Format := Format;
+  Desc.SampleDesc.Count := 1;
+  Desc.Usage := D3D11_USAGE_STAGING;
+  Desc.CPUAccessFlags := D3D11_CPU_ACCESS_READ;
+
+  hr := FDevice.CreateTexture2D(Desc, nil, FStagingTex);
+  if Failed(hr) then
+    raise Exception.CreateFmt('CreateTexture2D(Staging) failed: 0x%.8x', [hr]);
+end;
+
+function TDxgiScreenCapturer.CaptureFrame(out RawBgra: TBytes; out OutWidth, OutHeight: Integer;
+  const CropRect: TRect; UseCrop: Boolean; TimeoutMs: UINT): Boolean;
+var
+  hr: HRESULT;
+  FrameInfo: DXGI_OUTDUPL_FRAME_INFO;
+  DesktopResource: IDXGIResource;
+  AcquiredTex: ID3D11Texture2D;
+  Mapped: D3D11_MAPPED_SUBRESOURCE;
+  TargetRect: TRect;
+  RowBytes, y: Integer;
+  SrcPtr, DstPtr: PByte;
+begin
+  Result := False;
+
+  if UseCrop then
+  begin
+    TargetRect := CropRect;
+    TargetRect.NormalizeRect;
+    TargetRect.Intersect(TRect.Create(0, 0, FWidth, FHeight));
+    if TargetRect.IsEmpty then
+      Exit(False);
+  end
+  else
+    TargetRect := TRect.Create(0, 0, FWidth, FHeight);
+
+  OutWidth := TargetRect.Width;
+  OutHeight := TargetRect.Height;
+  RowBytes := OutWidth * 4; // BGRA = 1ピクセル4バイト
+
+  hr := FDuplication.AcquireNextFrame(TimeoutMs, FrameInfo, DesktopResource);
+
+  // 画面更新がない場合(タイムアウト)は直前のキャッシュフレームを再利用
+  if hr = DXGI_ERROR_WAIT_TIMEOUT then
+  begin
+    if Length(FLastFrame) = RowBytes * OutHeight then
+    begin
+      RawBgra := Copy(FLastFrame);
+      Exit(True);
+    end;
+    Exit(False);
+  end;
+
+  if Failed(hr) then
+    Exit(False);
+
+  try
+    if Failed(DesktopResource.QueryInterface(ID3D11Texture2D, AcquiredTex)) then
+      Exit(False);
+
+    FContext.CopyResource(FStagingTex, AcquiredTex);
+
+    hr := FContext.Map(FStagingTex, 0, D3D11_MAP_READ, 0, Mapped);
+    if Succeeded(hr) then
+    begin
+      try
+        SetLength(FLastFrame, RowBytes * OutHeight);
+
+        // 開始行(TargetRect.Top)と開始列(TargetRect.Left * 4)へポインタを直接移動してクロップ
+        SrcPtr := PByte(Mapped.pData) + (TargetRect.Top * Integer(Mapped.RowPitch)) + (TargetRect.Left * 4);
+        DstPtr := @FLastFrame[0];
+
+        for y := 0 to OutHeight - 1 do
+        begin
+          Move(SrcPtr^, DstPtr^, RowBytes);
+          Inc(SrcPtr, Mapped.RowPitch);
+          Inc(DstPtr, RowBytes);
+        end;
+
+        RawBgra := Copy(FLastFrame);
+        Result := True;
+      finally
+        FContext.Unmap(FStagingTex, 0);
+      end;
+    end;
+  finally
+    DesktopResource := nil;
+    FDuplication.ReleaseFrame;
+  end;
+end;
+
+{ Helper Functions }
+
+function TestEncoderAvailable(const EncoderName: string): Boolean;
 var
   StartupInfo: TStartupInfo;
   ProcessInfo: TProcessInformation;
   CmdLine: string;
+  ExitCode: DWORD;
 begin
   Result := False;
 
@@ -67,7 +268,9 @@ begin
   StartupInfo.dwFlags := STARTF_USESHOWWINDOW;
   StartupInfo.wShowWindow := SW_HIDE;
 
-  CmdLine := Command;
+  CmdLine := Format(
+    'ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=black:s=256x256:d=0.1 -vframes 1 -c:v %s -f null -',
+    [EncoderName]);
   UniqueString(CmdLine);
 
   if CreateProcess(
@@ -82,42 +285,155 @@ begin
     StartupInfo,
     ProcessInfo) then
   begin
-    WaitForSingleObject(ProcessInfo.hProcess, INFINITE);
-    CloseHandle(ProcessInfo.hProcess);
-    CloseHandle(ProcessInfo.hThread);
-    Result := True;
+    try
+      if WaitForSingleObject(ProcessInfo.hProcess, 5000) = WAIT_OBJECT_0 then
+      begin
+        if GetExitCodeProcess(ProcessInfo.hProcess, ExitCode) then
+          Result := (ExitCode = 0);
+      end
+      else
+        TerminateProcess(ProcessInfo.hProcess, 1);
+    finally
+      CloseHandle(ProcessInfo.hProcess);
+      CloseHandle(ProcessInfo.hThread);
+    end;
   end;
 end;
 
-procedure SavePngToAnimation(const pngs: TArray<TPngImage>; const FileName: string; Framerate: Integer);
+function DetectBestVideoEncoder: string;
+const
+  HardwareEncoders: array[0..2] of string = ('h264_nvenc', 'h264_qsv', 'h264_amf');
 var
-  dirPath, cmd: string;
+  enc: string;
 begin
-  if Length(pngs) = 0 then
+  if CachedEncoder <> '' then
+    Exit(CachedEncoder);
+
+  for enc in HardwareEncoders do
+  begin
+    if TestEncoderAvailable(enc) then
+    begin
+      CachedEncoder := enc;
+      Exit(CachedEncoder);
+    end;
+  end;
+
+  CachedEncoder := 'libx264';
+  Result := CachedEncoder;
+end;
+
+function BuildFfmpegCommand(Width, Height, Fps: Integer; const OutputFile: string): string;
+var
+  Encoder, CodecArgs: string;
+begin
+  Encoder := DetectBestVideoEncoder;
+
+  if Encoder = 'h264_nvenc' then
+    CodecArgs := '-c:v h264_nvenc -preset p4 -rc vbr -cq 22 -b:v 0 -pix_fmt yuv420p'
+  else if Encoder = 'h264_qsv' then
+    CodecArgs := '-c:v h264_qsv -preset faster -global_quality 22 -pix_fmt yuv420p'
+  else if Encoder = 'h264_amf' then
+    CodecArgs := '-c:v h264_amf -quality speed -rc cqp -qp_i 22 -qp_p 22 -pix_fmt yuv420p'
+  else
+    CodecArgs := '-c:v libx264 -preset fast -threads 0 -crf 20 -pix_fmt yuv420p';
+
+  // DXGIから届くBGRA(32bit)生データをそのまま受け取る
+  Result := Format(
+    'ffmpeg -y -f rawvideo -pixel_format bgra -video_size %dx%d -framerate %d -i - ' +
+    '-vf "pad=ceil(iw/2)*2:ceil(ih/2)*2" %s -r 30 "%s"',
+    [Width, Height, Fps, CodecArgs, OutputFile]);
+end;
+
+function StartFfmpegPipeProcess(const Command: string; out ProcessInfo: TProcessInformation;
+  out hStdInWrite: THandle): Boolean;
+var
+  SecAttr: TSecurityAttributes;
+  StartupInfo: TStartupInfo;
+  hStdInRead, hNulOut: THandle;
+  CmdLine: string;
+begin
+  Result := False;
+  hStdInWrite := 0;
+  ZeroMemory(@ProcessInfo, SizeOf(ProcessInfo));
+
+  ZeroMemory(@SecAttr, SizeOf(SecAttr));
+  SecAttr.nLength := SizeOf(SecAttr);
+  SecAttr.bInheritHandle := True;
+  SecAttr.lpSecurityDescriptor := nil;
+
+  if not CreatePipe(hStdInRead, hStdInWrite, @SecAttr, 1024 * 1024 * 8) then
     Exit;
 
-  dirPath := IncludeTrailingPathDelimiter(ExtractFilePath(FileName));
+  SetHandleInformation(hStdInWrite, HANDLE_FLAG_INHERIT, 0);
 
-  for var i := 0 to High(pngs) do
-    pngs[i].SaveToFile(Format('%s%.3d.png', [dirPath, i + 1]));
+  hNulOut := CreateFile('NUL', GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_WRITE,
+    @SecAttr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
 
-  // パスに空白が含まれても動作するよう "" で囲む
-  cmd := Format('ffmpeg -y -framerate %d -i "%s%%03d.png" -c:v libx264 -pix_fmt yuv420p -crf 20 -r 30 "%s"',
-    [Framerate, dirPath, FileName]);
-  RunConsoleCommand(cmd);
+  ZeroMemory(@StartupInfo, SizeOf(StartupInfo));
+  StartupInfo.cb := SizeOf(StartupInfo);
+  StartupInfo.dwFlags := STARTF_USESHOWWINDOW or STARTF_USESTDHANDLES;
+  StartupInfo.wShowWindow := SW_HIDE;
+  StartupInfo.hStdInput := hStdInRead;
+  StartupInfo.hStdOutput := hNulOut;
+  StartupInfo.hStdError := hNulOut;
 
-  for var i := 0 to High(pngs) do
-    DeleteFile(Format('%s%.3d.png', [dirPath, i + 1]));
+  CmdLine := Command;
+  UniqueString(CmdLine);
+
+  if CreateProcess(
+    nil,
+    PChar(CmdLine),
+    nil,
+    nil,
+    True,
+    CREATE_NO_WINDOW,
+    nil,
+    nil,
+    StartupInfo,
+    ProcessInfo) then
+  begin
+    Result := True;
+  end
+  else
+  begin
+    CloseHandle(hStdInWrite);
+    hStdInWrite := 0;
+  end;
+
+  CloseHandle(hStdInRead);
+  if hNulOut <> INVALID_HANDLE_VALUE then
+    CloseHandle(hNulOut);
 end;
 
-procedure TForm1.FormDestroy(Sender: TObject);
+function WriteAllToPipe(hPipe: THandle; const Buffer: TBytes): Boolean;
+var
+  BytesWritten, Remaining: DWORD;
+  Ptr: PByte;
 begin
-  List.Free;
+  Result := False;
+  if Length(Buffer) = 0 then
+    Exit(True);
+
+  Remaining := Length(Buffer);
+  Ptr := @Buffer[0];
+
+  while Remaining > 0 do
+  begin
+    if not WriteFile(hPipe, Ptr^, Remaining, BytesWritten, nil) then
+      Exit;
+    if BytesWritten = 0 then
+      Exit;
+    Inc(Ptr, BytesWritten);
+    Dec(Remaining, BytesWritten);
+  end;
+
+  Result := True;
 end;
+
+{ TForm1 }
 
 procedure TForm1.FormCreate(Sender: TObject);
 begin
-  List := TObjectList<TPngImage>.Create;
   data.sleeptime := 3000;
   data.shotsecond := 30;
   data.shotcount := 20;
@@ -129,7 +445,8 @@ var
   y, m, d, hour, minute, second, msec: Word;
   useCrop: Boolean;
   cropRect: TRect;
-  totalFrames, sleepMs, fps, waitMs: Integer;
+  totalFrames, fps, waitMs: Integer;
+  frameIntervalMs: Double;
 begin
   if Assigned(task) then
     Exit;
@@ -142,7 +459,6 @@ begin
     cropRect := Form2.rect;
   end;
 
-  List.Clear;
   Caption := Format(title, ['[準備中]']);
 
   DecodeDateTime(Now, y, m, d, hour, minute, second, msec);
@@ -154,13 +470,12 @@ begin
 
   ForceDirectories(path);
 
-  // 録画中に設定が変わっても影響しないようローカル変数にコピー
   waitMs := data.sleeptime;
   fps := data.shotcount;
   if fps <= 0 then
     fps := 10;
   totalFrames := data.shotsecond * fps;
-  sleepMs := 1000 div fps;
+  frameIntervalMs := 1000.0 / fps;
 
   if waitMs > 0 then
     Sleep(waitMs);
@@ -173,60 +488,108 @@ begin
   task := TTask.Run(
     procedure
     var
-      canceled: Boolean;
-      bmp, bmp2: TBitmap;
-      png: TPngImage;
+      canceled, pipeStarted, writeOk, useDxgi, captured: Boolean;
       currentTask: ITask;
+      dxgi: TDxgiScreenCapturer;
+      queue: TThreadedQueue<TBytes>;
+      writerTask: ITask;
+      ProcInfo: TProcessInformation;
+      hStdInWrite: THandle;
+      sw: TStopwatch;
+      nextFrameTimeMs, remainMs: Double;
+      rawFrame: TBytes;
+      vidW, vidH: Integer;
+      cmd: string;
     begin
       currentTask := task;
       canceled := False;
-      bmp2 := TBitmap.Create;
+      pipeStarted := False;
+      hStdInWrite := 0;
+      dxgi := nil;
+
+      // DXGI初期化（RDPなど非対応環境の場合はGDIへ自動フォールバック）
       try
-        if useCrop then
-          bmp2.SetSize(cropRect.Width, cropRect.Height);
+        dxgi := TDxgiScreenCapturer.Create(0);
+        useDxgi := True;
+      except
+        useDxgi := False;
+      end;
 
-        for var i := 1 to totalFrames do
-        begin
-          if (currentTask <> nil) and (currentTask.Status = TTaskStatus.Canceled) then
+      queue := TThreadedQueue<TBytes>.Create(16, INFINITE, 100);
+      try
+        try
+          sw := TStopwatch.StartNew;
+          for var i := 1 to totalFrames do
           begin
-            canceled := True;
-            Break;
-          end;
-
-          bmp := nil;
-          png := TPngImage.Create;
-          try
-            CaptureScreenToImage(bmp);
-            if useCrop then
+            if (currentTask <> nil) and (currentTask.Status = TTaskStatus.Canceled) then
             begin
-              bmp.Canvas.Lock;
-              bmp2.Canvas.Lock;
-              try
-                bmp2.Canvas.CopyRect(
-                  TRect.Create(0, 0, bmp2.Width, bmp2.Height),
-                  bmp.Canvas,
-                  cropRect);
-              finally
-                bmp2.Canvas.Unlock;
-                bmp.Canvas.Unlock;
-              end;
-              png.Assign(bmp2);
-            end
-            else
-              png.Assign(bmp);
+              canceled := True;
+              Break;
+            end;
 
-            List.Add(png);
-          except
-            png.Free;
-            raise;
+            captured := False;
+            if useDxgi then
+            begin
+              // 初回フレームのみ画面更新を最大100ms待機して確実に取得
+              captured := dxgi.CaptureFrame(rawFrame, vidW, vidH, cropRect, useCrop,
+                IfThen(i = 1, 100, 8));
+            end;
+
+            // DXGI非対応または初回取得失敗時はGDIでフォールバック取得
+            if not captured then
+            begin
+              CaptureScreenToRawBgraGdi(rawFrame, vidW, vidH, useCrop, cropRect);
+            end;
+
+            if not pipeStarted then
+            begin
+              cmd := BuildFfmpegCommand(vidW, vidH, fps, targetFile);
+
+              if not StartFfmpegPipeProcess(cmd, ProcInfo, hStdInWrite) then
+                raise Exception.Create('ffmpegの起動に失敗しました。PATH設定を確認してください。');
+
+              pipeStarted := True;
+
+              writerTask := TTask.Run(
+                procedure
+                var
+                  buf: TBytes;
+                begin
+                  while queue.PopItem(buf) = TWaitResult.wrSignaled do
+                  begin
+                    if Length(buf) = 0 then
+                      Break;
+
+                    writeOk := WriteAllToPipe(hStdInWrite, buf);
+                    if not writeOk then
+                      Break;
+                  end;
+                  CloseHandle(hStdInWrite);
+                  hStdInWrite := 0;
+                end);
+            end;
+
+            queue.PushItem(rawFrame);
+
+            if i < totalFrames then
+            begin
+              nextFrameTimeMs := i * frameIntervalMs;
+              remainMs := nextFrameTimeMs - sw.Elapsed.TotalMilliseconds;
+              if remainMs > 1.0 then
+                Sleep(Trunc(remainMs));
+            end;
           end;
-          bmp.Free;
 
-          if i < totalFrames then
-            Sleep(sleepMs);
+          if pipeStarted then
+          begin
+            queue.PushItem(nil);
+            writerTask.Wait;
+          end;
+        finally
+          dxgi.Free;
         end;
       finally
-        bmp2.Free;
+        queue.Free;
       end;
 
       TThread.Queue(nil,
@@ -236,43 +599,36 @@ begin
           if canceled then
             Caption := Format(title, ['中断'])
           else
-            Caption := Format(title, ['処理中']);
+            Caption := Format(title, ['仕上げ中']);
         end);
+
+      if pipeStarted then
+      begin
+        WaitForSingleObject(ProcInfo.hProcess, INFINITE);
+        CloseHandle(ProcInfo.hProcess);
+        CloseHandle(ProcInfo.hThread);
+      end;
 
       if canceled then
       begin
+        if FileExists(targetFile) then
+          DeleteFile(targetFile);
         TThread.Queue(nil,
           procedure
           begin
-            List.Clear;
             task := nil;
           end);
         Exit;
       end;
 
-      try
-        SavePngToAnimation(List.ToArray, targetFile, fps);
-        TThread.Queue(nil,
-          procedure
-          begin
-            List.Clear;
-            task := nil;
-            ShowMessage('完成');
-            Caption := Format(title, ['']);
-          end);
-      except
-        on E: Exception do
+      TThread.Queue(nil,
+        procedure
         begin
-          TThread.Queue(nil,
-            procedure
-            begin
-              List.Clear;
-              task := nil;
-              ShowMessage('保存エラー: ' + E.Message);
-              Caption := Format(title, ['']);
-            end);
-        end;
-      end;
+          task := nil;
+          ShowMessage(Format('完成 (キャプチャ: %s / エンコーダ: %s)',
+            [if useDxgi then 'DXGI' else 'GDI', CachedEncoder]));
+          Caption := Format(title, ['']);
+        end);
     end);
 end;
 
@@ -302,30 +658,59 @@ begin
   end;
 end;
 
-procedure TForm1.CaptureScreenToImage(out Bitmap: TBitmap);
+procedure TForm1.CaptureScreenToRawBgraGdi(out RawBgra: TBytes; out OutWidth, OutHeight: Integer;
+  UseCrop: Boolean; const CropRect: TRect);
 var
   DesktopDC, MemDC: HDC;
   DesktopHandle: HWND;
   OldObj: HGDIOBJ;
-  rect: TRect;
+  ScreenRect, TargetRect: TRect;
+  Bmp: TBitmap;
+  y, RowBytes: Integer;
+  DstPtr: PByte;
 begin
   DesktopHandle := GetDesktopWindow;
   DesktopDC := GetDC(DesktopHandle);
   try
-    GetWindowRect(DesktopHandle, rect);
+    GetWindowRect(DesktopHandle, ScreenRect);
+
+    if UseCrop then
+    begin
+      TargetRect := CropRect;
+      TargetRect.NormalizeRect;
+      TargetRect.Intersect(ScreenRect);
+    end
+    else
+      TargetRect := ScreenRect;
+
+    OutWidth := TargetRect.Width;
+    OutHeight := TargetRect.Height;
+    RowBytes := OutWidth * 4;
+    SetLength(RawBgra, RowBytes * OutHeight);
 
     MemDC := CreateCompatibleDC(DesktopDC);
     try
-      Bitmap := TBitmap.Create;
-      Bitmap.Width := rect.Width;
-      Bitmap.Height := rect.Height;
-
-      // 元のGDIオブジェクトを保持して解放前に戻す
-      OldObj := SelectObject(MemDC, Bitmap.Handle);
+      Bmp := TBitmap.Create;
       try
-        BitBlt(MemDC, 0, 0, rect.Width, rect.Height, DesktopDC, 0, 0, SRCCOPY);
+        Bmp.PixelFormat := pf32bit;
+        Bmp.Width := OutWidth;
+        Bmp.Height := OutHeight;
+
+        OldObj := SelectObject(MemDC, Bmp.Handle);
+        try
+          BitBlt(MemDC, 0, 0, OutWidth, OutHeight, DesktopDC, TargetRect.Left, TargetRect.Top, SRCCOPY);
+        finally
+          SelectObject(MemDC, OldObj);
+        end;
+
+        DstPtr := @RawBgra[0];
+        for y := 0 to OutHeight - 1 do
+        begin
+          Move(Bmp.ScanLine[y]^, DstPtr^, RowBytes);
+          Inc(DstPtr, RowBytes);
+        end;
       finally
-        SelectObject(MemDC, OldObj);
+        Bmp.Free;
       end;
     finally
       DeleteDC(MemDC);
