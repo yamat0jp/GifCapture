@@ -1,21 +1,43 @@
-unit Unit1;
+﻿unit Unit1;
 
 interface
 
 uses
   Winapi.Windows, Winapi.Messages, System.SysUtils, System.Variants, System.Classes, Vcl.Graphics,
-  Vcl.Controls, Vcl.Forms, Vcl.Dialogs, System.Actions, Vcl.ActnList,
+  Vcl.Controls, Vcl.Forms, Vcl.Dialogs, System.Actions, Vcl.ActnList, System.Types,
   Vcl.ToolWin, Vcl.ActnMan, Vcl.ActnCtrls, Vcl.PlatformDefaultStyleActnCtrls,
   Vcl.ExtCtrls, System.Generics.Collections, Vcl.StdCtrls, System.SyncObjs,
   System.Threading, Winapi.D3D11, Winapi.Dxgi, Winapi.Dxgi1_2, Winapi.DxgiFormat, Winapi.D3DCommon;
 
 type
+  TClickRipple = record
+    ScreenPos: TPoint;
+    StartTick: UInt64;
+    IsRightButton: Boolean;
+  end;
+
+  /// <summary>
+  /// 左右クリックの押下検知と波紋アニメーション管理
+  /// </summary>
+  TClickRippleTracker = class
+  private
+    FRipples: TList<TClickRipple>;
+    FPrevLeftDown: Boolean;
+    FPrevRightDown: Boolean;
+    procedure AddRipple(IsRight: Boolean);
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure Update;
+    property Ripples: TList<TClickRipple> read FRipples;
+  end;
+
   TDataRecord = record
     sleeptime, shotsecond, shotcount: Integer;
   end;
 
   /// <summary>
-  /// Desktop Duplication API (DXGI 1.2) ��p����������ʃL���v�`���N���X
+  /// Desktop Duplication API (DXGI 1.2) を用いた高速画面キャプチャクラス
   /// </summary>
   TDxgiScreenCapturer = class
   private
@@ -26,17 +48,19 @@ type
     FWidth: Integer;
     FHeight: Integer;
     FLastFrame: TBytes;
+    FDesktopOrigin: TPoint; // 追加: モニターの左上デスクトップ座標
     procedure CreateStagingTexture(Width, Height: Integer; Format: DXGI_FORMAT);
   public
     constructor Create(OutputIndex: UINT = 0);
     destructor Destroy; override;
 
+    // TDxgiScreenCapturer.CaptureFrame のシグネチャ変更
     function CaptureFrame(out RawBgra: TBytes; out OutWidth, OutHeight: Integer;
       const CropRect: TRect; UseCrop: Boolean = False;
-      TimeoutMs: UINT = 16): Boolean;
+      TimeoutMs: UINT = 16; RippleTracker: TClickRippleTracker = nil): Boolean;
 
     /// <summary>
-    /// ����^�C���A�E�g����GDI�Ŏ擾�����t���[�����L���b�V���֕⊮����
+    /// 初回タイムアウト時にGDIで取得したフレームをキャッシュへ補完する
     /// </summary>
     procedure SeedInitialFrame(const RawBgra: TBytes);
 
@@ -92,177 +116,252 @@ var
   data: TDataRecord;
   CachedEncoder: string = '';
 
-{ TDxgiScreenCapturer }
-
-constructor TDxgiScreenCapturer.Create(OutputIndex: UINT);
-const
-  FeatureLevels: array[0..1] of D3D_FEATURE_LEVEL = (
-    D3D_FEATURE_LEVEL_11_0,
-    D3D_FEATURE_LEVEL_10_1
-  );
-var
-  hr: HRESULT;
-  FeatureLevel: D3D_FEATURE_LEVEL;
-  DxgiDevice: IDXGIDevice;
-  DxgiAdapter: IDXGIAdapter;
-  DxgiOutput: IDXGIOutput;
-  DxgiOutput1: IDXGIOutput1;
-  OutDesc: DXGI_OUTPUT_DESC;
-begin
-  inherited Create;
-
-  hr := D3D11CreateDevice(
-    nil,
-    D3D_DRIVER_TYPE_HARDWARE,
-    0,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    @FeatureLevels[0],
-    Length(FeatureLevels),
-    D3D11_SDK_VERSION,
-    FDevice,
-    FeatureLevel,
-    FContext
-  );
-  if Failed(hr) then
-    raise Exception.CreateFmt('D3D11CreateDevice failed: 0x%.8x', [hr]);
-
-  if Failed(FDevice.QueryInterface(IDXGIDevice, DxgiDevice)) then
-    raise Exception.Create('IDXGIDevice query failed');
-
-  if Failed(DxgiDevice.GetAdapter(DxgiAdapter)) then
-    raise Exception.Create('GetAdapter failed');
-
-  hr := DxgiAdapter.EnumOutputs(OutputIndex, DxgiOutput);
-  if Failed(hr) then
-    raise Exception.CreateFmt('EnumOutputs(%d) failed: 0x%.8x', [OutputIndex, hr]);
-
-  DxgiOutput.GetDesc(OutDesc);
-  FWidth := OutDesc.DesktopCoordinates.Width;
-  FHeight := OutDesc.DesktopCoordinates.Height;
-
-  if Failed(DxgiOutput.QueryInterface(IDXGIOutput1, DxgiOutput1)) then
-    raise Exception.Create('IDXGIOutput1 query failed');
-
-  hr := DxgiOutput1.DuplicateOutput(FDevice, FDuplication);
-  if Failed(hr) then
-    raise Exception.CreateFmt('DuplicateOutput failed: 0x%.8x', [hr]);
-
-  CreateStagingTexture(FWidth, FHeight, DXGI_FORMAT_B8G8R8A8_UNORM);
-end;
-
-destructor TDxgiScreenCapturer.Destroy;
-begin
-  FDuplication := nil;
-  FStagingTex := nil;
-  FContext := nil;
-  FDevice := nil;
-  inherited;
-end;
-
-procedure TDxgiScreenCapturer.CreateStagingTexture(Width, Height: Integer; Format: DXGI_FORMAT);
-var
-  Desc: D3D11_TEXTURE2D_DESC;
-  hr: HRESULT;
-begin
-  ZeroMemory(@Desc, SizeOf(Desc));
-  Desc.Width := Width;
-  Desc.Height := Height;
-  Desc.MipLevels := 1;
-  Desc.ArraySize := 1;
-  Desc.Format := Format;
-  Desc.SampleDesc.Count := 1;
-  Desc.Usage := D3D11_USAGE_STAGING;
-  Desc.CPUAccessFlags := D3D11_CPU_ACCESS_READ;
-
-  hr := FDevice.CreateTexture2D(Desc, nil, FStagingTex);
-  if Failed(hr) then
-    raise Exception.CreateFmt('CreateTexture2D(Staging) failed: 0x%.8x', [hr]);
-end;
-
-procedure TDxgiScreenCapturer.SeedInitialFrame(const RawBgra: TBytes);
-begin
-  FLastFrame := Copy(RawBgra);
-end;
-
-function TDxgiScreenCapturer.CaptureFrame(out RawBgra: TBytes; out OutWidth, OutHeight: Integer;
-  const CropRect: TRect; UseCrop: Boolean; TimeoutMs: UINT): Boolean;
-var
-  hr: HRESULT;
-  FrameInfo: DXGI_OUTDUPL_FRAME_INFO;
-  DesktopResource: IDXGIResource;
-  AcquiredTex: ID3D11Texture2D;
-  Mapped: D3D11_MAPPED_SUBRESOURCE;
-  TargetRect: TRect;
-  RowBytes, y: Integer;
-  SrcPtr, DstPtr: PByte;
-begin
-  Result := False;
-
-  if UseCrop then
-  begin
-    TargetRect := CropRect;
-    TargetRect.NormalizeRect;
-    TargetRect.Intersect(TRect.Create(0, 0, FWidth, FHeight));
-    if TargetRect.IsEmpty then
-      Exit(False);
-  end
-  else
-    TargetRect := TRect.Create(0, 0, FWidth, FHeight);
-
-  OutWidth := TargetRect.Width;
-  OutHeight := TargetRect.Height;
-  RowBytes := OutWidth * 4;
-
-  hr := FDuplication.AcquireNextFrame(TimeoutMs, FrameInfo, DesktopResource);
-
-  if hr = DXGI_ERROR_WAIT_TIMEOUT then
-  begin
-    if Length(FLastFrame) = RowBytes * OutHeight then
-    begin
-      RawBgra := Copy(FLastFrame);
-      Exit(True);
-    end;
-    Exit(False);
-  end;
-
-  if Failed(hr) then
-    Exit(False);
-
-  try
-    if Failed(DesktopResource.QueryInterface(ID3D11Texture2D, AcquiredTex)) then
-      Exit(False);
-
-    FContext.CopyResource(FStagingTex, AcquiredTex);
-
-    hr := FContext.Map(FStagingTex, 0, D3D11_MAP_READ, 0, Mapped);
-    if Succeeded(hr) then
-    begin
-      try
-        SetLength(FLastFrame, RowBytes * OutHeight);
-
-        SrcPtr := PByte(Mapped.pData) + (TargetRect.Top * Integer(Mapped.RowPitch)) + (TargetRect.Left * 4);
-        DstPtr := @FLastFrame[0];
-
-        for y := 0 to OutHeight - 1 do
-        begin
-          Move(SrcPtr^, DstPtr^, RowBytes);
-          Inc(SrcPtr, Mapped.RowPitch);
-          Inc(DstPtr, RowBytes);
-        end;
-
-        RawBgra := Copy(FLastFrame);
-        Result := True;
-      finally
-        FContext.Unmap(FStagingTex, 0);
-      end;
-    end;
-  finally
-    DesktopResource := nil;
-    FDuplication.ReleaseFrame;
-  end;
-end;
 
 { Helper Functions }
+
+procedure DrawRippleRingOnBgra(var RawBgra: TBytes; Width, Height: Integer;
+  CenterX, CenterY: Integer; Radius, Thickness, Alpha: Single;
+  ColorR, ColorG, ColorB: Byte);
+var
+  MinX, MaxX, MinY, MaxY, x, y: Integer;
+  OuterR, InnerR, dx, dy, Dist, EdgeAlpha, FinalAlpha, InvAlpha: Single;
+  RowStride, Offset: Integer;
+  PixelPtr: PByte;
+begin
+  if (Alpha <= 0.01) or (Radius <= 0.5) then
+    Exit;
+
+  OuterR := Radius + Thickness * 0.5;
+  InnerR := Max(0.0, Radius - Thickness * 0.5);
+
+  MinX := Max(0, Floor(CenterX - OuterR - 1));
+  MaxX := Min(Width - 1, Ceil(CenterX + OuterR + 1));
+  MinY := Max(0, Floor(CenterY - OuterR - 1));
+  MaxY := Min(Height - 1, Ceil(CenterY + OuterR + 1));
+
+  RowStride := Width * 4;
+
+  for y := MinY to MaxY do
+  begin
+    dy := y - CenterY;
+    for x := MinX to MaxX do
+    begin
+      dx := x - CenterX;
+      Dist := Sqrt(dx * dx + dy * dy);
+
+      // リング内外の1px幅でアンチエイリアス係数(0.0〜1.0)を算出
+      if (Dist >= InnerR - 1.0) and (Dist <= OuterR + 1.0) then
+      begin
+        EdgeAlpha := 1.0;
+        if Dist > OuterR then
+          EdgeAlpha := 1.0 - (Dist - OuterR)
+        else if Dist < InnerR then
+          EdgeAlpha := 1.0 - (InnerR - Dist);
+
+        FinalAlpha := EnsureRange(EdgeAlpha, 0.0, 1.0) * Alpha;
+        if FinalAlpha > 0.01 then
+        begin
+          InvAlpha := 1.0 - FinalAlpha;
+          Offset := (y * RowStride) + (x * 4);
+          PixelPtr := @RawBgra[Offset];
+
+          // BGRA順でアルファブレンド
+          PixelPtr[0] := Round(PixelPtr[0] * InvAlpha + ColorB * FinalAlpha);
+          PixelPtr[1] := Round(PixelPtr[1] * InvAlpha + ColorG * FinalAlpha);
+          PixelPtr[2] := Round(PixelPtr[2] * InvAlpha + ColorR * FinalAlpha);
+        end;
+      end;
+    end;
+  end;
+end;
+
+procedure DrawMouseCursorAndRipplesOnBgra(var RawBgra: TBytes; Width, Height: Integer;
+  const Origin: TPoint; RippleTracker: TClickRippleTracker);
+const
+  RIPPLE_DURATION_MS = 400.0;
+var
+  CursorInfo: TCursorInfo;
+  IconInfo: TIconInfo;
+  CurX, CurY, RowBytes: Integer;
+  ScreenDC, MemDC: HDC;
+  BmpInfo: TBitmapInfo;
+  DibBmp: HBITMAP;
+  OldObj: HGDIOBJ;
+  BitsPtr: Pointer;
+  NowTick: UInt64;
+  Ripple: TClickRipple;
+  Progress, EaseOut, Radius, Alpha: Single;
+begin
+  if (Width <= 0) or (Height <= 0) or (Length(RawBgra) < Width * Height * 4) then
+    Exit;
+
+  // 1. 先にクリック波紋を描画（カーソルの下に配置）
+  if Assigned(RippleTracker) then
+  begin
+    RippleTracker.Update;
+    NowTick := GetTickCount64;
+
+    for Ripple in RippleTracker.Ripples do
+    begin
+      Progress := (NowTick - Ripple.StartTick) / RIPPLE_DURATION_MS;
+      if (Progress >= 0.0) and (Progress < 1.0) then
+      begin
+        // イージング（最初は素早く広がり、後半ゆっくり減衰）
+        EaseOut := 1.0 - Sqr(1.0 - Progress);
+        Radius := 6.0 + (28.0 * EaseOut);
+        Alpha := 0.85 * (1.0 - Progress);
+
+        if Ripple.IsRightButton then
+          // 右クリック: コーラルレッド
+          DrawRippleRingOnBgra(RawBgra, Width, Height,
+            Ripple.ScreenPos.X - Origin.X, Ripple.ScreenPos.Y - Origin.Y,
+            Radius, 3.0, Alpha, 255, 70, 110)
+        else
+          // 左クリック: スカイブルー
+          DrawRippleRingOnBgra(RawBgra, Width, Height,
+            Ripple.ScreenPos.X - Origin.X, Ripple.ScreenPos.Y - Origin.Y,
+            Radius, 3.0, Alpha, 0, 170, 255);
+      end;
+    end;
+  end;
+
+  // 2. その上にマウスポインタを描画
+  ZeroMemory(@CursorInfo, SizeOf(CursorInfo));
+  CursorInfo.cbSize := SizeOf(CursorInfo);
+  if not GetCursorInfo(CursorInfo) then
+    Exit;
+
+  if (CursorInfo.Flags and CURSOR_SHOWING) = 0 then
+    Exit;
+
+  ZeroMemory(@IconInfo, SizeOf(IconInfo));
+  if not GetIconInfo(CursorInfo.hCursor, IconInfo) then
+    Exit;
+  try
+    CurX := CursorInfo.ptScreenPos.X - Integer(IconInfo.xHotspot) - Origin.X;
+    CurY := CursorInfo.ptScreenPos.Y - Integer(IconInfo.yHotspot) - Origin.Y;
+  finally
+    if IconInfo.hbmMask <> 0 then
+      DeleteObject(IconInfo.hbmMask);
+    if IconInfo.hbmColor <> 0 then
+      DeleteObject(IconInfo.hbmColor);
+  end;
+
+  if (CurX >= Width) or (CurY >= Height) or (CurX + 128 <= 0) or (CurY + 128 <= 0) then
+    Exit;
+
+  RowBytes := Width * 4;
+  ZeroMemory(@BmpInfo, SizeOf(BmpInfo));
+  BmpInfo.bmiHeader.biSize := SizeOf(TBitmapInfoHeader);
+  BmpInfo.bmiHeader.biWidth := Width;
+  BmpInfo.bmiHeader.biHeight := -Height;
+  BmpInfo.bmiHeader.biPlanes := 1;
+  BmpInfo.bmiHeader.biBitCount := 32;
+  BmpInfo.bmiHeader.biCompression := BI_RGB;
+
+  ScreenDC := GetDC(0);
+  try
+    MemDC := CreateCompatibleDC(ScreenDC);
+    try
+      DibBmp := CreateDIBSection(MemDC, BmpInfo, DIB_RGB_COLORS, BitsPtr, 0, 0);
+      if DibBmp <> 0 then
+      try
+        OldObj := SelectObject(MemDC, DibBmp);
+        try
+          Move(RawBgra[0], BitsPtr^, RowBytes * Height);
+          DrawIconEx(MemDC, CurX, CurY, CursorInfo.hCursor, 0, 0, 0, 0, DI_NORMAL);
+          Move(BitsPtr^, RawBgra[0], RowBytes * Height);
+        finally
+          SelectObject(MemDC, OldObj);
+        end;
+      finally
+        DeleteObject(DibBmp);
+      end;
+    finally
+      DeleteDC(MemDC);
+    end;
+  finally
+    ReleaseDC(0, ScreenDC);
+  end;
+end;
+
+procedure DrawMouseCursorOnBgra(var RawBgra: TBytes; Width, Height: Integer; const Origin: TPoint);
+var
+  CursorInfo: TCursorInfo;
+  IconInfo: TIconInfo;
+  CurX, CurY, RowBytes: Integer;
+  ScreenDC, MemDC: HDC;
+  BmpInfo: TBitmapInfo;
+  DibBmp: HBITMAP;
+  OldObj: HGDIOBJ;
+  BitsPtr: Pointer;
+begin
+  if (Width <= 0) or (Height <= 0) or (Length(RawBgra) < Width * Height * 4) then
+    Exit;
+
+  ZeroMemory(@CursorInfo, SizeOf(CursorInfo));
+  CursorInfo.cbSize := SizeOf(CursorInfo);
+  if not GetCursorInfo(CursorInfo) then
+    Exit;
+
+  // カーソルが非表示状態なら何もしない
+  if (CursorInfo.Flags and CURSOR_SHOWING) = 0 then
+    Exit;
+
+  // ホットスポット（カーソルの先端位置）を取得
+  ZeroMemory(@IconInfo, SizeOf(IconInfo));
+  if not GetIconInfo(CursorInfo.hCursor, IconInfo) then
+    Exit;
+  try
+    // キャプチャ領域内の相対座標へ変換（DWORDのアンダーフロー防止のためIntegerへキャスト）
+    CurX := CursorInfo.ptScreenPos.X - Integer(IconInfo.xHotspot) - Origin.X;
+    CurY := CursorInfo.ptScreenPos.Y - Integer(IconInfo.yHotspot) - Origin.Y;
+  finally
+    if IconInfo.hbmMask <> 0 then
+      DeleteObject(IconInfo.hbmMask);
+    if IconInfo.hbmColor <> 0 then
+      DeleteObject(IconInfo.hbmColor);
+  end;
+
+  // キャプチャ領域外にカーソルがある場合はスキップ
+  if (CurX >= Width) or (CurY >= Height) or (CurX + 128 <= 0) or (CurY + 128 <= 0) then
+    Exit;
+
+  RowBytes := Width * 4;
+  ZeroMemory(@BmpInfo, SizeOf(BmpInfo));
+  BmpInfo.bmiHeader.biSize := SizeOf(TBitmapInfoHeader);
+  BmpInfo.bmiHeader.biWidth := Width;
+  BmpInfo.bmiHeader.biHeight := -Height; // トップダウンDIB
+  BmpInfo.bmiHeader.biPlanes := 1;
+  BmpInfo.bmiHeader.biBitCount := 32;
+  BmpInfo.bmiHeader.biCompression := BI_RGB;
+
+  ScreenDC := GetDC(0);
+  try
+    MemDC := CreateCompatibleDC(ScreenDC);
+    try
+      DibBmp := CreateDIBSection(MemDC, BmpInfo, DIB_RGB_COLORS, BitsPtr, 0, 0);
+      if DibBmp <> 0 then
+      try
+        OldObj := SelectObject(MemDC, DibBmp);
+        try
+          // 現在のフレーム画像をDIBへコピーし、その上にカーソルを描画して書き戻す
+          Move(RawBgra[0], BitsPtr^, RowBytes * Height);
+          DrawIconEx(MemDC, CurX, CurY, CursorInfo.hCursor, 0, 0, 0, 0, DI_NORMAL);
+          Move(BitsPtr^, RawBgra[0], RowBytes * Height);
+        finally
+          SelectObject(MemDC, OldObj);
+        end;
+      finally
+        DeleteObject(DibBmp);
+      end;
+    finally
+      DeleteDC(MemDC);
+    end;
+  finally
+    ReleaseDC(0, ScreenDC);
+  end;
+end;
 
 function TestEncoderAvailable(const EncoderName: string): Boolean;
 var
@@ -439,6 +538,187 @@ begin
   Result := True;
 end;
 
+{ TDxgiScreenCapturer }
+
+constructor TDxgiScreenCapturer.Create(OutputIndex: UINT);
+const
+  FeatureLevels: array[0..1] of D3D_FEATURE_LEVEL = (
+    D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_10_1
+  );
+var
+  hr: HRESULT;
+  FeatureLevel: D3D_FEATURE_LEVEL;
+  DxgiDevice: IDXGIDevice;
+  DxgiAdapter: IDXGIAdapter;
+  DxgiOutput: IDXGIOutput;
+  DxgiOutput1: IDXGIOutput1;
+  OutDesc: DXGI_OUTPUT_DESC;
+begin
+  inherited Create;
+
+  hr := D3D11CreateDevice(
+    nil,
+    D3D_DRIVER_TYPE_HARDWARE,
+    0,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    @FeatureLevels[0],
+    Length(FeatureLevels),
+    D3D11_SDK_VERSION,
+    FDevice,
+    FeatureLevel,
+    FContext
+  );
+  if Failed(hr) then
+    raise Exception.CreateFmt('D3D11CreateDevice failed: 0x%.8x', [hr]);
+
+  if Failed(FDevice.QueryInterface(IDXGIDevice, DxgiDevice)) then
+    raise Exception.Create('IDXGIDevice query failed');
+
+  if Failed(DxgiDevice.GetAdapter(DxgiAdapter)) then
+    raise Exception.Create('GetAdapter failed');
+
+  hr := DxgiAdapter.EnumOutputs(OutputIndex, DxgiOutput);
+  if Failed(hr) then
+    raise Exception.CreateFmt('EnumOutputs(%d) failed: 0x%.8x', [OutputIndex, hr]);
+
+  DxgiOutput.GetDesc(OutDesc);
+  FWidth := OutDesc.DesktopCoordinates.Width;
+  FHeight := OutDesc.DesktopCoordinates.Height;
+  FDesktopOrigin := OutDesc.DesktopCoordinates.TopLeft; // 追加
+
+  if Failed(DxgiOutput.QueryInterface(IDXGIOutput1, DxgiOutput1)) then
+    raise Exception.Create('IDXGIOutput1 query failed');
+
+  hr := DxgiOutput1.DuplicateOutput(FDevice, FDuplication);
+  if Failed(hr) then
+    raise Exception.CreateFmt('DuplicateOutput failed: 0x%.8x', [hr]);
+
+  CreateStagingTexture(FWidth, FHeight, DXGI_FORMAT_B8G8R8A8_UNORM);
+end;
+
+destructor TDxgiScreenCapturer.Destroy;
+begin
+  FDuplication := nil;
+  FStagingTex := nil;
+  FContext := nil;
+  FDevice := nil;
+  inherited;
+end;
+
+procedure TDxgiScreenCapturer.CreateStagingTexture(Width, Height: Integer; Format: DXGI_FORMAT);
+var
+  Desc: D3D11_TEXTURE2D_DESC;
+  hr: HRESULT;
+begin
+  ZeroMemory(@Desc, SizeOf(Desc));
+  Desc.Width := Width;
+  Desc.Height := Height;
+  Desc.MipLevels := 1;
+  Desc.ArraySize := 1;
+  Desc.Format := Format;
+  Desc.SampleDesc.Count := 1;
+  Desc.Usage := D3D11_USAGE_STAGING;
+  Desc.CPUAccessFlags := D3D11_CPU_ACCESS_READ;
+
+  hr := FDevice.CreateTexture2D(Desc, nil, FStagingTex);
+  if Failed(hr) then
+    raise Exception.CreateFmt('CreateTexture2D(Staging) failed: 0x%.8x', [hr]);
+end;
+
+procedure TDxgiScreenCapturer.SeedInitialFrame(const RawBgra: TBytes);
+begin
+  FLastFrame := Copy(RawBgra);
+end;
+
+// TDxgiScreenCapturer.CaptureFrame のシグネチャ変更
+function TDxgiScreenCapturer.CaptureFrame(out RawBgra: TBytes; out OutWidth, OutHeight: Integer;
+  const CropRect: TRect; UseCrop: Boolean = False;
+  TimeoutMs: UINT = 16; RippleTracker: TClickRippleTracker = nil): Boolean;
+var
+  hr: HRESULT;
+  FrameInfo: DXGI_OUTDUPL_FRAME_INFO;
+  DesktopResource: IDXGIResource;
+  AcquiredTex: ID3D11Texture2D;
+  Mapped: D3D11_MAPPED_SUBRESOURCE;
+  TargetRect: TRect;
+  RowBytes, y: Integer;
+  SrcPtr, DstPtr: PByte;
+begin
+  Result := False;
+
+  if UseCrop then
+  begin
+    TargetRect := CropRect;
+    TargetRect.NormalizeRect;
+    TargetRect.Intersect(TRect.Create(0, 0, FWidth, FHeight));
+    if TargetRect.IsEmpty then
+      Exit(False);
+  end
+  else
+    TargetRect := TRect.Create(0, 0, FWidth, FHeight);
+
+  OutWidth := TargetRect.Width;
+  OutHeight := TargetRect.Height;
+  RowBytes := OutWidth * 4;
+
+  hr := FDuplication.AcquireNextFrame(TimeoutMs, FrameInfo, DesktopResource);
+
+  // 画面更新がない場合（タイムアウト）
+  if hr = DXGI_ERROR_WAIT_TIMEOUT then
+  begin
+    if Length(FLastFrame) = RowBytes * OutHeight then
+    begin
+      RawBgra := Copy(FLastFrame);
+      DrawMouseCursorAndRipplesOnBgra(RawBgra, OutWidth, OutHeight,
+        Point(FDesktopOrigin.X + TargetRect.Left, FDesktopOrigin.Y + TargetRect.Top),
+        RippleTracker);
+      Exit(True);
+    end;
+    Exit(False);
+  end;
+
+  if Failed(hr) then
+    Exit(False);
+
+  try
+    if Failed(DesktopResource.QueryInterface(ID3D11Texture2D, AcquiredTex)) then
+      Exit(False);
+
+    FContext.CopyResource(FStagingTex, AcquiredTex);
+
+    hr := FContext.Map(FStagingTex, 0, D3D11_MAP_READ, 0, Mapped);
+    if Succeeded(hr) then
+    begin
+      try
+        SetLength(FLastFrame, RowBytes * OutHeight);
+
+        SrcPtr := PByte(Mapped.pData) + (TargetRect.Top * Integer(Mapped.RowPitch)) + (TargetRect.Left * 4);
+        DstPtr := @FLastFrame[0];
+
+        for y := 0 to OutHeight - 1 do
+        begin
+          Move(SrcPtr^, DstPtr^, RowBytes);
+          Inc(SrcPtr, Mapped.RowPitch);
+          Inc(DstPtr, RowBytes);
+        end;
+
+        // 新規フレーム取得成功時（FLastFrame にはカーソル無し画像を保存）
+        RawBgra := Copy(FLastFrame);
+        DrawMouseCursorAndRipplesOnBgra(RawBgra, OutWidth, OutHeight,
+          Point(FDesktopOrigin.X + TargetRect.Left, FDesktopOrigin.Y + TargetRect.Top),
+          RippleTracker);
+        Result := True;
+      finally
+        FContext.Unmap(FStagingTex, 0);
+      end;
+    end;
+  finally
+    DesktopResource := nil;
+    FDuplication.ReleaseFrame;
+  end;
+end;
+
 { TForm1 }
 
 procedure TForm1.FormCreate(Sender: TObject);
@@ -459,7 +739,7 @@ end;
 procedure TForm1.SetRunningUI(IsRunning: Boolean; const StatusText: string);
 begin
   if IsRunning then
-    Action1.Caption := '���~'
+    Action1.Caption := '中止'
   else
     Action1.Caption := FDefaultAction1Caption;
 
@@ -472,7 +752,7 @@ procedure TForm1.CancelCapture;
 begin
   if Assigned(FTask) then
   begin
-    Caption := Format(title, ['[���f������...]']);
+    Caption := Format(title, ['[中断処理中...]']);
     FCancelEvent.SetEvent;
     FTask.Cancel;
   end;
@@ -487,7 +767,7 @@ var
   totalFrames, fps, waitMs: Integer;
   frameIntervalMs: Double;
 begin
-  // ���s���i�ҋ@���E�B�e���j�ɍăN���b�N���ꂽ�ꍇ�͑����ɃL�����Z��
+  // 実行中（待機中・撮影中）に再クリックされた場合は即座にキャンセル
   if Assigned(FTask) then
   begin
     CancelCapture;
@@ -519,7 +799,7 @@ begin
   frameIntervalMs := 1000.0 / fps;
 
   FCancelEvent.ResetEvent;
-  SetRunningUI(True, if waitMs > 0 then '[�ҋ@��]' else '[�B�e��]');
+  SetRunningUI(True, if waitMs > 0 then '[待機中]' else '[撮影中]');
 
   FTask := TTask.Run(
     procedure
@@ -535,6 +815,7 @@ begin
       rawFrame: TBytes;
       vidW, vidH: Integer;
       cmd, errorMsg: string;
+      rippleTracker: TClickRippleTracker;
     begin
       canceled := False;
       pipeStarted := False;
@@ -543,7 +824,7 @@ begin
       errorMsg := '';
 
       try
-        // 1. �J�n�O�̑ҋ@�t�F�[�Y�iUI���~�߂��A�L�����Z�����͑����ɔ�����j
+        // 1. 開始前の待機フェーズ（UIを止めず、キャンセル時は即座に抜ける）
         if waitMs > 0 then
         begin
           if FCancelEvent.WaitFor(waitMs) = wrSignaled then
@@ -552,19 +833,19 @@ begin
 
         if not canceled then
         begin
-          // �E�B���h�E���ŏ������ĉ�ʕ`�悪���������̂������҂i�������L�����Z���\�j
+          // ウィンドウを最小化して画面描画が落ち着くのを少し待つ（ここもキャンセル可能）
           TThread.Synchronize(nil,
             procedure
             begin
               WindowState := TWindowState.wsMinimized;
-              SetRunningUI(True, '[�B�e��]');
+              SetRunningUI(True, '[撮影中]');
             end);
 
           if FCancelEvent.WaitFor(200) = wrSignaled then
             canceled := True;
         end;
 
-        // 2. �L���v�`�����G���R�[�h�t�F�[�Y
+        // 2. キャプチャ＆エンコードフェーズ
         if not canceled then
         begin
           try
@@ -574,7 +855,8 @@ begin
             useDxgi := False;
           end;
 
-          // �v�b�V���ɂ��L���^�C���A�E�g(2000ms)��ݒ肵�A�p�C�v�ُ펞�̃f�b�h���b�N��h�~
+          // プッシュにも有限タイムアウト(2000ms)を設定し、パイプ異常時のデッドロックを防止
+          rippleTracker:=TClickRippleTracker.Create;
           queue := TThreadedQueue<TBytes>.Create(16, 2000, 500);
           try
             try
@@ -590,21 +872,26 @@ begin
                 captured := False;
                 if useDxgi then
                   captured := dxgi.CaptureFrame(rawFrame, vidW, vidH, cropRect, useCrop,
-                    IfThen(i = 1, 100, 8));
+                    IfThen(i = 1, 100, 8), rippleTracker);
 
-                // ����t���[�����^�C���A�E�g�����ꍇ��GDI�ŕ⊮���ADXGI�L���b�V���ɂ��o�^
+                // 初回フレームがタイムアウトした場合はGDIで補完し、DXGIキャッシュにも登録
                 if not captured then
                 begin
                   CaptureScreenToRawBgraGdi(rawFrame, vidW, vidH, useCrop, cropRect);
                   if useDxgi then
-                    dxgi.SeedInitialFrame(rawFrame);
+                    dxgi.SeedInitialFrame(rawFrame); // カーソル無し状態でキャッシュへ保存
+
+                  if useCrop then
+                    DrawMouseCursorAndRipplesOnBgra(rawFrame, vidW, vidH, cropRect.TopLeft, rippleTracker)
+                  else
+                    DrawMouseCursorAndRipplesOnBgra(rawFrame, vidW, vidH, Point(0, 0), rippleTracker);
                 end;
 
                 if not pipeStarted then
                 begin
                   cmd := BuildFfmpegCommand(vidW, vidH, fps, targetFile);
                   if not StartFfmpegPipeProcess(cmd, ProcInfo, hStdInWrite) then
-                    raise Exception.Create('ffmpeg�̋N���Ɏ��s���܂����BPATH�ݒ���m�F���Ă��������B');
+                    raise Exception.Create('ffmpegの起動に失敗しました。PATH設定を確認してください。');
 
                   pipeStarted := True;
 
@@ -671,16 +958,16 @@ begin
         end;
       end;
 
-      // 3. �㏈���iffmpeg�v���Z�X�I���ҋ@��UI���A�j
+      // 3. 後処理（ffmpegプロセス終了待機とUI復帰）
       TThread.Queue(nil,
         procedure
         begin
           if WindowState = TWindowState.wsMinimized then
             WindowState := TWindowState.wsNormal;
           if canceled then
-            Caption := Format(title, ['[���f]'])
+            Caption := Format(title, ['[中断]'])
           else
-            Caption := Format(title, ['[�d�グ��]']);
+            Caption := Format(title, ['[仕上げ中]']);
         end);
 
       if pipeStarted then
@@ -702,9 +989,9 @@ begin
           FTask := nil;
           SetRunningUI(False, '');
           if errorMsg <> '' then
-            Application.MessageBox(PChar(errorMsg), '�G���[', MB_ICONERROR or MB_OK)
+            Application.MessageBox(PChar(errorMsg), 'エラー', MB_ICONERROR or MB_OK)
           else if not canceled then
-            ShowMessage(Format('���� (�L���v�`��: %s / �G���R�[�_: %s)',
+            ShowMessage(Format('完成 (キャプチャ: %s / エンコーダ: %s)',
               [if useDxgi then 'DXGI' else 'GDI', CachedEncoder]));
         end);
     end);
@@ -804,6 +1091,64 @@ begin
   begin
     CanClose := False;
     CancelCapture;
+  end;
+end;
+
+{ TClickRippleTracker }
+
+constructor TClickRippleTracker.Create;
+begin
+  inherited Create;
+  FRipples := TList<TClickRipple>.Create;
+end;
+
+destructor TClickRippleTracker.Destroy;
+begin
+  FRipples.Free;
+  inherited;
+end;
+
+procedure TClickRippleTracker.AddRipple(IsRight: Boolean);
+var
+  Pt: TPoint;
+  Ripple: TClickRipple;
+begin
+  if GetCursorPos(Pt) then
+  begin
+    Ripple.ScreenPos := Pt;
+    Ripple.StartTick := GetTickCount64;
+    Ripple.IsRightButton := IsRight;
+    FRipples.Add(Ripple);
+  end;
+end;
+
+procedure TClickRippleTracker.Update;
+const
+  RIPPLE_DURATION_MS = 400;
+var
+  LeftDown, RightDown: Boolean;
+  NowTick: UInt64;
+  i: Integer;
+begin
+  // 最上位ビットが1なら現在押下中
+  LeftDown := (GetAsyncKeyState(VK_LBUTTON) and $8000) <> 0;
+  RightDown := (GetAsyncKeyState(VK_RBUTTON) and $8000) <> 0;
+
+  // 押された瞬間（立ち上がりエッジ）で波紋を生成
+  if LeftDown and (not FPrevLeftDown) then
+    AddRipple(False);
+  if RightDown and (not FPrevRightDown) then
+    AddRipple(True);
+
+  FPrevLeftDown := LeftDown;
+  FPrevRightDown := RightDown;
+
+  // 再生が終わった波紋を削除
+  NowTick := GetTickCount64;
+  for i := FRipples.Count - 1 downto 0 do
+  begin
+    if (NowTick - FRipples[i].StartTick) >= RIPPLE_DURATION_MS then
+      FRipples.Delete(i);
   end;
 end;
 
