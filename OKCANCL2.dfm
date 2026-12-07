@@ -21,7 +21,7 @@ object OKRightDlg: TOKRightDlg
     Top = 88
     Width = 43
     Height = 15
-    Caption = 'ver 1.5.1'
+    Caption = 'ver 1.7.1'
   end
   object Label2: TLabel
     Left = 24
