@@ -23,6 +23,8 @@ type
     UpDown3: TUpDown;
     Label6: TLabel;
     Label7: TLabel;
+    CheckBox1: TCheckBox;
+    procedure CheckBox1Click(Sender: TObject);
   private
     { Private 宣言 }
   public
@@ -35,5 +37,14 @@ var
 implementation
 
 {$R *.dfm}
+
+procedure TOKRightDlg.CheckBox1Click(Sender: TObject);
+var
+  bool: Boolean;
+begin
+  bool:=not CheckBox1.Checked;
+  Edit2.Enabled:=bool;
+  UpDown2.Enabled:=bool;
+end;
 
 end.

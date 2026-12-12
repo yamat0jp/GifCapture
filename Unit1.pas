@@ -762,7 +762,7 @@ procedure TForm1.Action1Execute(Sender: TObject);
 var
   s, path, targetFile: string;
   y, m, d, hour, minute, second, msec: Word;
-  useCrop: Boolean;
+  useCrop, timelimit: Boolean;
   cropRect: TRect;
   totalFrames, fps, waitMs: Integer;
   frameIntervalMs: Double;
@@ -797,6 +797,8 @@ begin
     fps := 10;
   totalFrames := data.shotsecond * fps;
   frameIntervalMs := 1000.0 / fps;
+
+  timelimit:=not OKRightDlg.CheckBox1.Checked;
 
   FCancelEvent.ResetEvent;
   SetRunningUI(True, if waitMs > 0 then '[待機中]' else '[撮影中]');
@@ -861,7 +863,8 @@ begin
           try
             try
               sw := TStopwatch.StartNew;
-              for var i := 1 to totalFrames do
+              var i:=1;
+              while not timelimit or (i < totalFrames) do
               begin
                 if FCancelEvent.WaitFor(0) = wrSignaled then
                 begin
@@ -979,7 +982,7 @@ begin
 
       if canceled then
       begin
-        if FileExists(targetFile) then
+        if FileExists(targetFile) and timelimit then
           DeleteFile(targetFile);
       end;
 

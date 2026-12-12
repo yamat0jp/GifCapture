@@ -21,7 +21,7 @@ object OKRightDlg: TOKRightDlg
     Top = 88
     Width = 43
     Height = 15
-    Caption = 'ver 1.7.1'
+    Caption = 'ver 1.8.1'
   end
   object Label2: TLabel
     Left = 24
@@ -31,7 +31,7 @@ object OKRightDlg: TOKRightDlg
     Caption = #38283#22987#24453#12385#26178#38291
   end
   object Label3: TLabel
-    Left = 215
+    Left = 180
     Top = 27
     Width = 28
     Height = 15
@@ -52,14 +52,14 @@ object OKRightDlg: TOKRightDlg
     Caption = #12501#12524#12540#12512#12524#12540#12488
   end
   object Label6: TLabel
-    Left = 215
+    Left = 180
     Top = 70
     Width = 17
     Height = 15
     Caption = 'sec'
   end
   object Label7: TLabel
-    Left = 209
+    Left = 180
     Top = 115
     Width = 16
     Height = 15
@@ -86,15 +86,15 @@ object OKRightDlg: TOKRightDlg
     TabOrder = 1
   end
   object Edit1: TEdit
-    Left = 106
+    Left = 105
     Top = 24
-    Width = 81
+    Width = 53
     Height = 23
     TabOrder = 2
     Text = '0'
   end
   object UpDown1: TUpDown
-    Left = 187
+    Left = 158
     Top = 24
     Width = 16
     Height = 23
@@ -106,7 +106,7 @@ object OKRightDlg: TOKRightDlg
   object Edit2: TEdit
     Left = 106
     Top = 67
-    Width = 81
+    Width = 52
     Height = 23
     TabOrder = 4
     Text = '0'
@@ -114,13 +114,13 @@ object OKRightDlg: TOKRightDlg
   object Edit3: TEdit
     Left = 106
     Top = 112
-    Width = 81
+    Width = 52
     Height = 23
     TabOrder = 5
     Text = '20'
   end
   object UpDown2: TUpDown
-    Left = 187
+    Left = 158
     Top = 67
     Width = 16
     Height = 23
@@ -128,7 +128,7 @@ object OKRightDlg: TOKRightDlg
     TabOrder = 6
   end
   object UpDown3: TUpDown
-    Left = 187
+    Left = 158
     Top = 112
     Width = 16
     Height = 23
@@ -138,5 +138,14 @@ object OKRightDlg: TOKRightDlg
     Increment = 10
     Position = 20
     TabOrder = 7
+  end
+  object CheckBox1: TCheckBox
+    Left = 229
+    Top = 70
+    Width = 52
+    Height = 17
+    Caption = #28961#26399
+    TabOrder = 8
+    OnClick = CheckBox1Click
   end
 end
