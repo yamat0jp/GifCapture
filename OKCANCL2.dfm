@@ -8,6 +8,7 @@ object OKRightDlg: TOKRightDlg
   Color = clBtnFace
   ParentFont = True
   Position = poMainFormCenter
+  OnCreate = FormCreate
   TextHeight = 15
   object Bevel1: TBevel
     Left = 8

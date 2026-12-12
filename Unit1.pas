@@ -89,15 +89,18 @@ type
     FTask: ITask;
     FCancelEvent: TEvent;
     FDefaultAction1Caption: string;
+    FCheckBool: Boolean;
     procedure SetRunningUI(IsRunning: Boolean; const StatusText: string = '');
     procedure CancelCapture;
     procedure CaptureScreenToRawBgraGdi(out RawBgra: TBytes; out OutWidth, OutHeight: Integer;
       UseCrop: Boolean; const CropRect: TRect);
   public
+    property CheckBool: Boolean read FCheckBool write FCheckBool;
   end;
 
 var
   Form1: TForm1;
+  data: TDataRecord;
 
 implementation
 
@@ -105,7 +108,7 @@ implementation
 
 uses
   System.IOUtils, System.DateUtils, System.Diagnostics, System.Math,
-  Unit2, OKCANCL2;
+  Unit2, OKCANCL2, IniFIles;
 
 const
   title = 'Screen Capture %s';
@@ -113,7 +116,6 @@ const
   DXGI_ERROR_WAIT_TIMEOUT = HRESULT($887A0027);
 
 var
-  data: TDataRecord;
   CachedEncoder: string = '';
 
 
@@ -722,18 +724,38 @@ end;
 { TForm1 }
 
 procedure TForm1.FormCreate(Sender: TObject);
+var
+  ini: TIniFIle;
 begin
-  data.sleeptime := 3000;
-  data.shotsecond := 30;
-  data.shotcount := 20;
+  ini:=TIniFile.Create(ChangeFileExt(Application.ExeName,'.ini'));
+  try
+    data.sleeptime := ini.ReadInteger('setting','sleep',3000);
+    data.shotsecond := ini.ReadInteger('setting','span',30);
+    data.shotcount := ini.ReadInteger('setting','fps',20);
+    FCheckBool:=ini.ReadBool('setting','ignore',false);
+  finally
+    ini.Free;
+  end;
+
   FCancelEvent := TEvent.Create(nil, True, False, '');
   FDefaultAction1Caption := Action1.Caption;
   Caption := Format(title, ['']);
 end;
 
 procedure TForm1.FormDestroy(Sender: TObject);
+var
+  ini: TIniFile;
 begin
   FCancelEvent.Free;
+  ini:=TIniFile.Create(ChangeFileExt(Application.ExeName,'.ini'));
+  try
+    ini.WriteInteger('setting','sleep',data.sleeptime);
+    ini.WriteInteger('setting','span',data.shotsecond);
+    ini.WriteInteger('setting','fps',data.shotcount);
+    ini.WriteBool('setting','ignore',FCheckBool);
+  finally
+    ini.Free;
+  end;
 end;
 
 procedure TForm1.SetRunningUI(IsRunning: Boolean; const StatusText: string);
@@ -1013,17 +1035,20 @@ end;
 procedure TForm1.Action5Execute(Sender: TObject);
 begin
   with OKRightDlg do
-  begin
-    UpDown1.Position := data.sleeptime;
-    UpDown2.Position := data.shotsecond;
-    UpDown3.Position := data.shotcount;
     if ShowModal = mrOK then
     begin
       data.sleeptime := UpDown1.Position;
       data.shotsecond := UpDown2.Position;
       data.shotcount := UpDown3.Position;
+      CheckBool:=CheckBox1.Checked;
+    end
+    else
+    begin
+      UpDown1.Position := data.sleeptime;
+      UpDown2.Position := data.shotsecond;
+      UpDown3.Position := data.shotcount;
+      CheckBox1.Checked := CheckBool;
     end;
-  end;
 end;
 
 procedure TForm1.CaptureScreenToRawBgraGdi(out RawBgra: TBytes; out OutWidth, OutHeight: Integer;

@@ -24,6 +24,7 @@ type
     Label6: TLabel;
     Label7: TLabel;
     CheckBox1: TCheckBox;
+    procedure FormCreate(Sender: TObject);
     procedure CheckBox1Click(Sender: TObject);
   private
     { Private 宣言 }
@@ -37,6 +38,16 @@ var
 implementation
 
 {$R *.dfm}
+
+uses Unit1;
+
+procedure TOKRightDlg.FormCreate(Sender: TObject);
+begin
+  UpDown1.Position := data.sleeptime;
+  UpDown2.Position := data.shotsecond;
+  UpDown3.Position := data.shotcount;
+  CheckBox1.Checked:=Form1.CheckBool;
+end;
 
 procedure TOKRightDlg.CheckBox1Click(Sender: TObject);
 var
